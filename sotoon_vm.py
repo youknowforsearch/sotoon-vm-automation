@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Create Sotoon compute VMs from a declarative inventory.
 
-    ./sotoon_vm.py inventory.yaml [group ...] [--dry-run] [--delete] [--no-wait]
+    ./sotoon_vm.py inventory.yaml [group ...] [--dry-run] [--delete] [--no-wait] [--skip-nics]
+    ./sotoon_vm.py inventory.yaml [group ...] --release-ip [VM ...] [--dry-run]
 
 The inventory has top-level `vars:` inherited by every group and a `groups:` map
 that overrides them, ansible-style. Each group fans out to `count:` numbered VMs
-or to an explicit `hosts:` list, each with its own link and external IP.Naming a
-group on the command line limits the run to it. One VM failing does not stop the 
-rest.
+(elasticsearch -> elasticsearch-01 .. -40) or to an explicit `hosts:` list, each
+with its own link and external IP. Naming a group on the command
+line limits the run to it. One VM failing does not stop the rest.
 
 Credentials (`workspace:` and `token:`) live at the top of the inventory.
 API: https://api.sotoon.ir/redoc#tag/Compute
@@ -21,7 +22,9 @@ FAMILY = {"eco": "e", "economy": "e", "general": "g", "general-purpose": "g",
 
 
 class APIError(Exception):
-    pass
+    def __init__(self, msg, code=None):
+        super().__init__(msg)
+        self.code = code
 
 
 def instance_type(want):
@@ -80,7 +83,7 @@ def vm_names(cfg):
     if not count:
         return [cfg["name"]]
     start = int(cfg.get("start", 1))
-    width = len(str(start + count - 1))
+    width = int(cfg.get("width", len(str(start + count - 1))))
     return [f"{cfg['name']}-{i:0{width}d}" for i in range(start, start + count)]
 
 
@@ -100,7 +103,7 @@ class API:
                 return json.loads(r.read() or b"null")
         except urllib.error.HTTPError as e:
             raise APIError(f"{method} {url} -> {e.code}\n"
-                           f"{e.read().decode(errors='replace')[:600]}") from None
+                           f"{e.read().decode(errors='replace')[:600]}", e.code) from None
 
     def get(self, path):
         return self._call("GET", path)
@@ -114,24 +117,39 @@ class API:
             return name
         return self._call("POST", f"/workspaces/{self.ws}/{plural}", body)["metadata"]["name"]
 
+    def put(self, plural, obj):
+        """Full replace: PUT back what GET returned, edited."""
+        path = f"/workspaces/{self.ws}/{plural}/{obj['metadata']['name']}"
+        if self.dry_run:
+            print(f"# PUT {path}\n{json.dumps(obj['spec'], indent=2)}")
+            return obj
+        return self._call("PUT", path, obj)
+
     def delete(self, plural, name):
+        if self.dry_run:
+            print(f"# DELETE /workspaces/{self.ws}/{plural}/{name}")
+            return
         self._call("DELETE", f"/workspaces/{self.ws}/{plural}/{name}")
 
 
-def build(api, cfg, vm, itype):
+def build(api, cfg, vm, itype, skip_nics=False):
     labels, net = dict(cfg.get("labels", {})), cfg["network"]
 
-    external_ip = None
-    if net.get("public_ip"):
-        external_ip = api.post("ExternalIP", "external-ips", f"{vm}-eip",
-                               {"reserved": bool(net.get("reserve_ip", False))}, labels)
+    if skip_nics:
+        # Reuse the existing link and keep its current IP attachments.
+        link = f"{vm}-nic0"
+    else:
+        external_ip = None
+        if net.get("public_ip"):
+            external_ip = api.post("ExternalIP", "external-ips", f"{vm}-eip",
+                                   {"reserved": bool(net.get("reserve_ip", False))}, labels)
 
-    link_spec = {"vpcName": net["vpc"], "subnetName": net["subnet"]}
-    if net.get("ip"):
-        link_spec["ip"] = net["ip"]  # only sane for a single VM
-    if external_ip:
-        link_spec["externalIPRef"] = {"name": external_ip}
-    link = api.post("Link", "links", f"{vm}-nic0", link_spec, labels)
+        link_spec = {"vpcName": net["vpc"], "subnetName": net["subnet"]}
+        if net.get("ip"):
+            link_spec["ip"] = net["ip"]  # only sane for a single VM
+        if external_ip:
+            link_spec["externalIPRef"] = {"name": external_ip}
+        link = api.post("Link", "links", f"{vm}-nic0", link_spec, labels)
 
     # No volumes: the instance type's d<n> fixes the local OS disk, and network
     # disks are out of scope -- this API cannot create them, only reference claims.
@@ -190,14 +208,80 @@ def teardown(api, cfg):
     return failed
 
 
-def create_group(api, cfg, names):
+def until(check, timeout, every=5):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if check():
+            return True
+        time.sleep(every)
+    return False
+
+
+def release_ip(api, vms):
+    """Detach each VM's external IP from its link, then delete the IP.
+
+    The VM and its link are left running on the private network. The IP is read
+    from the live link, not from the -eip naming, so hand-made VMs work too.
+    Nothing changes until the plan is confirmed.
+    """
+    ws, plan, failed = api.ws, [], []
+    for vm in vms:
+        try:
+            inst = api.get(f"/workspaces/{ws}/instances/{vm}")
+            links = [api.get(f"/workspaces/{ws}/links/{i['link']}")
+                     for i in inst["spec"].get("interfaces") or []]
+        except APIError as e:
+            print(f"skip {vm}: {e.args[0].splitlines()[0]}")
+            failed.append(vm)
+            continue
+        for link in links:
+            ref = (link["spec"].get("externalIPRef") or {}).get("name")
+            if not ref:
+                continue
+            pub = (link["status"].get("externalIP") or {}).get("ip", "?")
+            print(f"  {vm}: {link['metadata']['name']} private={link['spec'].get('ip', '?')} "
+                  f"public={pub} ip-resource={ref}")
+            plan.append((vm, link, ref))
+        if not any(p[0] == vm for p in plan):
+            print(f"  {vm}: no external IP, nothing to do")
+    if not plan:
+        return failed
+    if api.dry_run:
+        print("dry run: nothing changed")
+        return failed
+    try:
+        answer = input(f"type 'DELETE {len(plan)}' to detach and delete these {len(plan)} IPs: ")
+    except EOFError:
+        answer = ""
+    if answer.strip() != f"DELETE {len(plan)}":
+        raise SystemExit("aborted, nothing changed")
+
+    for vm, link, ref in plan:
+        name = link["metadata"]["name"]
+        try:
+            link["spec"]["externalIPRef"] = None
+            api.put("links", link)
+            # The API does not detach on delete; make sure it is unbound first.
+            if not until(lambda: not (api.get(f"/workspaces/{ws}/links/{name}")["status"]
+                                      .get("externalIP") or {}).get("ip"), 120):
+                raise APIError(f"{name}: external IP still bound after 120s, not deleted")
+            print(f"detached {ref} from {vm}")
+            api.delete("external-ips", ref)
+            print(f"deleted external-ips/{ref}")
+        except APIError as e:
+            print(f"FAILED {vm}: {e.args[0].splitlines()[0]}")
+            failed.append(f"{vm}/{ref}")
+    return failed
+
+
+def create_group(api, cfg, names, skip_nics=False):
     """-> (created names, failed names). Errors are per VM, never fatal."""
     itype = instance_type(cfg["type"])
     print(f"{len(names)} x {itype} / {cfg['image']}: {names[0]} .. {names[-1]}")
     made, failed = [], []
     for vm in names:
         try:
-            made.append(build(api, cfg, vm, itype))
+            made.append(build(api, cfg, vm, itype, skip_nics))
         except APIError as e:
             print(f"  FAILED {vm}: {e.args[0]}")
             failed.append(vm)
@@ -212,8 +296,40 @@ def main():
     ap.add_argument("groups", nargs="*", help="limit the run to these groups")
     ap.add_argument("--dry-run", action="store_true", help="print request bodies, send nothing")
     ap.add_argument("--delete", action="store_true", help="tear the VMs and their networks down")
+    ap.add_argument("--release-ip", nargs="*", metavar="VM",
+                    help="detach and delete the external IPs of these VMs and/or the named "
+                         "groups' VMs; the VMs stay")
     ap.add_argument("--no-wait", action="store_true")
+    ap.add_argument("--skip-nics", action="store_true",
+                    help="reuse existing <vm>-nic0 links; do not create NICs or external IPs")
     args = ap.parse_args()
+
+    if args.skip_nics and (args.delete or args.release_ip is not None):
+        raise SystemExit("--skip-nics only applies to VM creation")
+
+    if args.release_ip is not None:
+        if args.delete:
+            raise SystemExit("--release-ip and --delete don't mix")
+        if not (args.groups or args.release_ip):
+            raise SystemExit("--release-ip needs group or VM names; refusing to touch the whole inventory")
+        doc = yaml.safe_load(args.inventory.read_text())
+        # A group name after the flag means the group, so word order doesn't matter.
+        names = [n for n in args.release_ip if n in (doc.get("groups") or {})]
+        vms = [n for n in args.release_ip if n not in names]
+        wanted = args.groups + names
+        workspace, token, groups = load_inventory(args.inventory, wanted)
+        by_region = {(doc.get("vars") or {}).get("region", "thr1"): vms}
+        for _, cfg in groups if wanted else ():
+            by_region.setdefault(cfg.get("region", "thr1"), []).extend(vm_names(cfg))
+        failed = []
+        for reg, vms in by_region.items():
+            if vms:
+                failed += release_ip(API(token, workspace, reg, args.dry_run), vms)
+        if failed:
+            print(f"PROBLEMS with {len(failed)}: {', '.join(failed)}")
+        return 1 if failed else 0
+    if args.delete and not args.groups:
+        raise SystemExit("--delete needs group names; refusing to tear down the whole inventory")
 
     workspace, token, groups = load_inventory(args.inventory, args.groups)
 
@@ -224,7 +340,7 @@ def main():
         if args.delete:
             failed += teardown(api, cfg)
             continue
-        made, bad = create_group(api, cfg, vm_names(cfg))
+        made, bad = create_group(api, cfg, vm_names(cfg), args.skip_nics)
         failed += bad
         wants_secret |= bool(cfg.get("user")) and bool(made)
         if made:
