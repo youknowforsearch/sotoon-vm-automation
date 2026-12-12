@@ -28,7 +28,7 @@ Requires `python3` and `PyYAML`.
 ./sotoon_vm.py inventory.yaml disk resize es-data-01-disk-3 --size 200Gi
 ./sotoon_vm.py inventory.yaml disk retier es-data-01-disk-3 --tier ultra2
 ./sotoon_vm.py inventory.yaml disk delete es-data-01-disk-3
-./sotoon_vm.py inventory.yaml disk create scratch --size 20Gi --dry-run   # print, send nothing
+./sotoon_vm.py --dry-run inventory.yaml disk create scratch --size 20Gi   # print, send no writes
 ```
 
 --skip-nics reuses each existing <vm>-nic0 Link and skips ExternalIP/Link creation.
@@ -171,8 +171,10 @@ references claims; disk CRUD goes through v1, so `disk` commands read
   general-purpose`, `volumeMode: Block`, `ReadWriteOnce`, tier in the
   `compute.cafebazaar.cloud/storage-tier` annotation. Default tier `premium`.
   `--attach` adds it to a VM right away.
-- **attach/detach** are a JSON patch on the instance: `add`/`remove`
-  `/spec/volumes/<n>` with `{persistentVolumeClaim:{claimName:NAME}}`.
+- **attach/detach** are a JSON patch on the instance. `attach` appends
+  `{persistentVolumeClaim:{claimName:NAME}}` via `/spec/volumes/-` (creating
+  `/spec/volumes` if the VM has none); `detach` `test`s the expected claim at the
+  index and then `remove`s it.
 - **delete** detaches first (deleting an attached claim is rejected) and only
   touches PVCs — a local/OS disk name errors out.
 - **resize** grows only; shrinking is refused before anything is sent.
@@ -180,9 +182,38 @@ references claims; disk CRUD goes through v1, so `disk` commands read
   `GET .../v1alpha1/storagetiers` (standard, premium, ultra, ultra2, ultra3,
   ultra5; this cluster also lists test/unlimited tiers).
 
-`--dry-run` is global (before or after the subcommand) and prints every request
-it would send. Detach/delete/resize/retier ask you to type a confirmation
-(`DETACH <name>`, `DELETE <name>`, …); `--yes` skips it.
+If your inventory has a VM group named `disk`, `inventory.yaml disk <action>` is
+ambiguous whenever `<action>` is also a disk command. That is rejected before
+anything runs; pass `--disk` to manage disks or `--vm` to run the VM groups
+(e.g. `--vm inventory.yaml disk list`).
+
+`--dry-run` is global (before or after the subcommand) and suppresses writes, but
+it still performs the authenticated GETs it needs — tier list, current size,
+attachment state, and the target VM for `create --attach` — so it needs a
+working token.
+
+Detach/delete/resize/retier ask you to type a confirmation (`DETACH <name>`,
+`DELETE <name>`, `RESIZE <name>`, `RETIER <name>`); `--yes` skips it.
+
+Safety details:
+
+- **detach** patches `test` for the expected `claimName` at the chosen volume
+  index immediately before `remove`, in the same JSON patch. A moved index
+  surfaces as a conflict and nothing is removed.
+- **delete** re-reads the PVC (uid check) *before* detaching, then detaches with
+  the guarded patch and deletes with a `DeleteOptions` `preconditions.uid` from
+  the PVC shown at confirmation. Sotoon's support for the uid precondition is
+  **unverified**; if the API rejects it, the command aborts and does not fall
+  back to an unconditional delete.
+- **create --attach** validates the target VM (including its `resourceVersion`)
+  before creating the PVC. If the PVC is created but attachment fails, it says so
+  and prints a shell-quoted `disk attach` command to resume (including `--disk`
+  when it was supplied, plus any `--workspace`/`--workspace-name` overrides).
+- **attach/resize/retier** prepend a `test` on the object's `resourceVersion`
+  read just before writing, so creating an absent
+  `spec.volumes`/`metadata.annotations` cannot overwrite a concurrent change and
+  a resize cannot shrink a disk someone else already grew. A changed object
+  fails the whole patch; the original API error is shown unchanged.
 
 ## Permissions
 

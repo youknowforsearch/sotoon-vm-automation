@@ -12,6 +12,9 @@
     ./sotoon_vm.py inventory.yaml disk resize NAME --size 30Gi
     ./sotoon_vm.py inventory.yaml disk retier NAME --tier ultra
 
+If the inventory also has a VM group named `disk`, pass --disk or --vm to
+choose the path explicitly.
+
 Disk commands talk to the v1 compute API and need `workspace_name:` in the
 inventory beside `workspace:` and `token:`; the namespace is
 `<workspace_name>-<workspace-without-dashes>`. Every disk command takes
@@ -26,7 +29,7 @@ line limits the run to it. One VM failing does not stop the rest.
 Credentials (`workspace:` and `token:`) live at the top of the inventory.
 API: https://api.sotoon.ir/redoc#tag/Compute
 """
-import argparse, json, pathlib, re, sys, time, urllib.error, urllib.request
+import argparse, json, pathlib, re, shlex, sys, time, urllib.error, urllib.request
 import yaml
 
 BASE = "https://api.sotoon.ir/compute/v2"
@@ -35,6 +38,7 @@ CORE_V1 = "api/v1"                          # core/v1, unencoded paths answer di
 CRD_V1 = "apis/compute.cafebazaar.cloud/v1alpha1"
 TIER_KEY = "compute.cafebazaar.cloud/storage-tier"
 TIER_POINTER = "/metadata/annotations/compute.cafebazaar.cloud~1storage-tier"
+DISK_ACTIONS = ("list", "create", "attach", "detach", "delete", "resize", "retier")
 FAMILY = {"eco": "e", "economy": "e", "general": "g", "general-purpose": "g",
           "compute": "c", "compute-optimized": "c", "memory": "m", "memory-optimized": "m"}
 
@@ -376,8 +380,8 @@ class DiskAPI:
     def patch(self, path, body):
         return self._call("PATCH", path, body, patch=True)
 
-    def delete(self, path):
-        return self._call("DELETE", path)
+    def delete(self, path, body=None):
+        return self._call("DELETE", path, body)
 
 
 def check_tier(api, tier):
@@ -408,9 +412,14 @@ def attachments(api, ns, claim):
     return found
 
 
-def detach_at(api, ns, vm, index):
-    api.patch(instance(ns, vm),
-              [{"op": "remove", "path": f"/spec/volumes/{index}"}])
+def detach_at(api, ns, vm, index, claim):
+    """Remove the volume only if the claim at that index is still the expected one."""
+    api.patch(instance(ns, vm), [
+        {"op": "test",
+         "path": f"/spec/volumes/{index}/persistentVolumeClaim/claimName",
+         "value": claim},
+        {"op": "remove", "path": f"/spec/volumes/{index}"},
+    ])
 
 
 def confirm(prompt, expected, yes):
@@ -422,6 +431,14 @@ def confirm(prompt, expected, yes):
         answer = ""
     if answer.strip() != expected:
         raise SystemExit("aborted, nothing changed")
+
+
+def require_resource_version(obj, what):
+    """Return metadata.resourceVersion, or fail closed before sending a write."""
+    rv = ((obj or {}).get("metadata") or {}).get("resourceVersion")
+    if not rv:
+        raise APIError(f"{what} has no resourceVersion; cannot guard the write", 0)
+    return rv
 
 
 def disk_list(api, ns, as_json):
@@ -462,9 +479,12 @@ def disk_list(api, ns, as_json):
           f"{sum(row['gib'] for row in rows):.0f} GiB")
 
 
-def disk_create(api, ns, name, size, tier, attach_to):
+def disk_create(api, ns, name, size, tier, attach_to, inventory, globals_):
     check_tier(api, tier)
     size = size_gi(size)
+    if attach_to:
+        vm = api.get(instance(ns, attach_to))  # fail before creating anything
+        require_resource_version(vm, f"instance {attach_to}")
     body = {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
             "metadata": {"name": name,
                          "annotations": {TIER_KEY: tier,
@@ -476,20 +496,48 @@ def disk_create(api, ns, name, size, tier, attach_to):
     if not api.dry_run:
         print(f"created {name} ({tier}, {size})")
     if attach_to:
-        disk_attach(api, ns, name, attach_to)
+        try:
+            disk_attach(api, ns, name, attach_to)
+        except APIError as e:
+            print(f"ERROR: PVC {name} exists, but attaching it to {attach_to} failed: "
+                  f"{e.args[0].splitlines()[0]}")
+            parts = [sys.argv[0]]
+            if globals_.get("disk"):
+                parts.append("--disk")
+            for key in ("workspace", "workspace_name"):
+                value = globals_.get(key)
+                if value:
+                    parts += ["--" + key.replace("_", "-"), value]
+            parts += [str(inventory), "disk", "attach", name, "--to", attach_to]
+            print("resume with: " + " ".join(shlex.quote(str(p)) for p in parts))
+            return 1
+    return 0
 
 
 def disk_attach(api, ns, name, vm):
     node = api.get(instance(ns, vm))
-    volumes = (node.get("spec") or {}).get("volumes") or []
-    if any((v.get("persistentVolumeClaim") or {}).get("claimName") == name for v in volumes):
+    volumes = (node.get("spec") or {}).get("volumes")
+    if any((v.get("persistentVolumeClaim") or {}).get("claimName") == name
+           for v in (volumes or [])):
         print(f"{name} already attached to {vm}")
         return
-    index = len(volumes)
-    api.patch(instance(ns, vm),
-              [{"op": "add", "path": f"/spec/volumes/{index}",
-                "value": {"persistentVolumeClaim": {"claimName": name}}}])
-    print(f"{'would attach' if api.dry_run else 'attached'} {name} to {vm} (volumes[{index}])")
+    value = {"persistentVolumeClaim": {"claimName": name}}
+    spec = node.get("spec") or {}
+    if isinstance(volumes, list):
+        # append, so existing volumes (and concurrent appends) are kept
+        ops = [{"op": "add", "path": "/spec/volumes/-", "value": value}]
+        where = "append"
+    elif "volumes" in spec:  # present but null: only replace if still null
+        ops = [{"op": "test", "path": "/spec/volumes", "value": None},
+               {"op": "add", "path": "/spec/volumes", "value": [value]}]
+        where = "/spec/volumes"
+    else:  # absent: create the list
+        ops = [{"op": "add", "path": "/spec/volumes", "value": [value]}]
+        where = "/spec/volumes"
+    rv = require_resource_version(node, f"instance {vm}")
+    ops.insert(0, {"op": "test", "path": "/metadata/resourceVersion", "value": rv})
+    api.patch(instance(ns, vm), ops)
+    print(f"{'would attach' if api.dry_run else 'attached'} {name} to {vm} ({where})")
 
 
 def disk_detach(api, ns, name, vm, yes):
@@ -507,33 +555,58 @@ def disk_detach(api, ns, name, vm, yes):
         print(f"  {name} -> {host} (volumes[{index}])")
     if api.dry_run:
         for host, index in targets:
-            detach_at(api, ns, host, index)
+            detach_at(api, ns, host, index, name)
         print("dry run: nothing changed")
         return
-    confirm(f"detach {name}", "DETACH", yes)
+    confirm(f"detach {name}", f"DETACH {name}", yes)
     for host, index in targets:
-        detach_at(api, ns, host, index)
+        try:
+            detach_at(api, ns, host, index, name)
+        except APIError as e:
+            raise SystemExit(f"detach conflict on {host} (volumes[{index}]): "
+                             f"{e.args[0].splitlines()[0]}\n"
+                             f"{name} is still attached to {host}; nothing else changed")
         print(f"detached {name} from {host}")
 
 
 def disk_delete(api, ns, name, yes):
     claim = api.get(pvc(ns, name))  # raises if it is not a PVC (e.g. a local disk)
+    uid = claim["metadata"].get("uid")
     tier = (claim["metadata"].get("annotations") or {}).get(TIER_KEY, "?")
+    if not uid:
+        raise SystemExit(f"refusing to delete {name}: no uid to guard against "
+                         "deleting a same-name replacement")
     targets = attachments(api, ns, name)
-    print(f"  {name} ({tier})")
+    precondition = {"apiVersion": "v1", "kind": "DeleteOptions",
+                    "preconditions": {"uid": uid}}
+    print(f"  {name} ({tier}) uid={uid}")
     for host, index in targets:
         print(f"    attached to {host} (volumes[{index}]) -> will detach")
     if api.dry_run:
         for host, index in targets:
-            detach_at(api, ns, host, index)
-        api.delete(pvc(ns, name))
+            detach_at(api, ns, host, index, name)
+        api.delete(pvc(ns, name), precondition)
         print("dry run: nothing changed")
         return
     confirm(f"delete {name}", f"DELETE {name}", yes)
+    fresh = api.get(pvc(ns, name))
+    if fresh["metadata"].get("uid") != uid:
+        raise SystemExit(f"{name} changed since confirmation "
+                         f"(uid {uid} -> {fresh['metadata'].get('uid')}); "
+                         "not detaching or deleting")
     for host, index in targets:
-        detach_at(api, ns, host, index)
+        try:
+            detach_at(api, ns, host, index, name)
+        except APIError as e:
+            raise SystemExit(f"detach conflict on {host} (volumes[{index}]): "
+                             f"{e.args[0].splitlines()[0]}\n{name} was not deleted")
         print(f"  detached from {host}")
-    api.delete(pvc(ns, name))
+    try:
+        api.delete(pvc(ns, name), precondition)
+    except APIError as e:
+        raise SystemExit(f"delete precondition was not accepted or failed: {e.args[0]}\n"
+                         f"{name} was not deleted; confirm Sotoon DeleteOptions/uid "
+                         "support before retrying")
     print(f"deleted {name}")
 
 
@@ -544,32 +617,47 @@ def disk_resize(api, ns, name, size, yes):
     new = size_gi(size)
     if gib(new) <= old:
         raise SystemExit(f"grow only: {name} is {old:.0f}Gi, refusing {new}")
+    rv = require_resource_version(claim, f"PVC {name}")
+    ops = [{"op": "test", "path": "/metadata/resourceVersion", "value": rv},
+           {"op": "replace", "path": "/spec/resources/requests/storage", "value": new}]
     if api.dry_run:
-        api.patch(pvc(ns, name),
-                  [{"op": "replace", "path": "/spec/resources/requests/storage", "value": new}])
+        api.patch(pvc(ns, name), ops)
         print("dry run: nothing changed")
         return
     confirm(f"resize {name} {old:.0f}Gi -> {new}", f"RESIZE {name}", yes)
-    api.patch(pvc(ns, name),
-              [{"op": "replace", "path": "/spec/resources/requests/storage", "value": new}])
+    api.patch(pvc(ns, name), ops)
     print(f"resized {name} -> {new}")
 
 
 def disk_retier(api, ns, name, tier, yes):
     check_tier(api, tier)
     claim = api.get(pvc(ns, name))
-    annotations = claim["metadata"].get("annotations") or {}
-    old = annotations.get(TIER_KEY, "?")
+    annotations = claim["metadata"].get("annotations")
+    old = (annotations or {}).get(TIER_KEY, "?")
     if old == tier:
         print(f"{name} is already {tier}")
         return
-    op = "replace" if TIER_KEY in annotations else "add"
+    meta = claim["metadata"]
+    if isinstance(annotations, dict):
+        # add replaces this member if present and keeps every other annotation
+        ops = [{"op": "add", "path": TIER_POINTER, "value": tier}]
+    elif "annotations" in meta:  # present but null: only replace if still null
+        ops = [{"op": "test", "path": "/metadata/annotations", "value": None},
+               {"op": "add", "path": "/metadata/annotations",
+                "value": {TIER_KEY: tier}}]
+    else:
+        # annotations absent: create the map; the resourceVersion test below
+        # fails if another writer changed the object since our GET.
+        ops = [{"op": "add", "path": "/metadata/annotations",
+                "value": {TIER_KEY: tier}}]
+    rv = require_resource_version(claim, f"PVC {name}")
+    ops.insert(0, {"op": "test", "path": "/metadata/resourceVersion", "value": rv})
     if api.dry_run:
-        api.patch(pvc(ns, name), [{"op": op, "path": TIER_POINTER, "value": tier}])
+        api.patch(pvc(ns, name), ops)
         print("dry run: nothing changed")
         return
     confirm(f"retier {name} {old} -> {tier}", f"RETIER {name}", yes)
-    api.patch(pvc(ns, name), [{"op": op, "path": TIER_POINTER, "value": tier}])
+    api.patch(pvc(ns, name), ops)
     print(f"retiered {name} {old} -> {tier}")
 
 
@@ -580,13 +668,18 @@ def split_globals(argv):
         arg = argv[index]
         if arg in ("--dry-run", "-n"):
             globals_["dry_run"] = True
+        elif arg in ("--disk", "--vm"):
+            globals_[arg.lstrip("-")] = True
         elif arg in ("--workspace", "--workspace-name"):
-            if index + 1 >= len(argv):
-                raise SystemExit(f"{arg} needs a value")
+            value = argv[index + 1] if index + 1 < len(argv) else None
+            if value is None or value.startswith("-"):
+                raise SystemExit(f"{arg} needs a value (got {value!r})")
             index += 1
-            globals_[arg.lstrip("-").replace("-", "_")] = argv[index]
+            globals_[arg.lstrip("-").replace("-", "_")] = value
         elif arg.startswith("--workspace=") or arg.startswith("--workspace-name="):
             key, value = arg.split("=", 1)
+            if not value or value.startswith("-"):
+                raise SystemExit(f"{key} needs a value")
             globals_[key.lstrip("-").replace("-", "_")] = value
         else:
             rest.append(arg)
@@ -594,8 +687,7 @@ def split_globals(argv):
     return globals_, rest
 
 
-def disk_main(path, argv):
-    globals_, argv = split_globals(argv)
+def disk_main(path, argv, globals_):
     parser = argparse.ArgumentParser(prog=f"{path.name} disk",
                                      description="Manage Sotoon network disks (v1 PVCs).")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -634,7 +726,10 @@ def disk_main(path, argv):
 
     args = parser.parse_args(argv)
 
-    doc = yaml.safe_load(path.read_text()) or {}
+    try:
+        doc = yaml.safe_load(path.read_text()) or {}
+    except (OSError, yaml.YAMLError) as e:
+        raise SystemExit(f"{path}: {e}")
     workspace = globals_.get("workspace") or doc.get("workspace")
     workspace_name = globals_.get("workspace_name") or doc.get("workspace_name")
     token = doc.get("token")
@@ -650,7 +745,8 @@ def disk_main(path, argv):
         if args.command == "list":
             disk_list(api, ns, args.json)
         elif args.command == "create":
-            disk_create(api, ns, args.name, args.size, args.tier, args.attach)
+            return disk_create(api, ns, args.name, args.size, args.tier,
+                               args.attach, path, globals_)
         elif args.command == "attach":
             disk_attach(api, ns, args.name, args.to)
         elif args.command == "detach":
@@ -669,12 +765,31 @@ def disk_main(path, argv):
 
 def main():
     argv = sys.argv[1:]
-    if "disk" in argv:
-        position = argv.index("disk")
-        if position == 0 or argv[position - 1].startswith("-"):
-            raise SystemExit("usage: sotoon_vm.py <inventory.yaml> disk <command> ... "
-                             "(the inventory comes before 'disk')")
-        return disk_main(pathlib.Path(argv[position - 1]), argv[position + 1:])
+    globals_, rest = split_globals(argv)
+    if globals_.get("disk") and globals_.get("vm"):
+        raise SystemExit("--disk and --vm don't mix")
+
+    disk_candidate = (len(rest) >= 3 and not rest[0].startswith("-")
+                      and rest[1] == "disk"
+                      and (rest[2] in DISK_ACTIONS or rest[2] in ("-h", "--help")))
+    if disk_candidate:
+        inventory = pathlib.Path(rest[0])
+        try:
+            groups = (yaml.safe_load(inventory.read_text()) or {}).get("groups") or {}
+        except (OSError, yaml.YAMLError):
+            groups = {}
+        ambiguous = "disk" in groups and rest[2] not in ("-h", "--help")
+        if globals_.get("vm"):
+            pass  # explicit VM selection falls through to the VM path
+        elif globals_.get("disk") or not ambiguous:
+            return disk_main(inventory, rest[3:], globals_)
+        else:
+            raise SystemExit(
+                f"ambiguous: the inventory has a VM group named 'disk' and "
+                f"'{rest[2]}' is also a disk command. Use --disk to manage disks, "
+                "or --vm to run the VM groups.")
+    elif globals_.get("disk"):
+        raise SystemExit("--disk needs: <inventory> disk <action> ...")
 
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -688,6 +803,7 @@ def main():
     ap.add_argument("--no-wait", action="store_true")
     ap.add_argument("--skip-nics", action="store_true",
                     help="reuse existing <vm>-nic0 links; do not create NICs or external IPs")
+    ap.add_argument("--vm", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     if args.skip_nics and (args.delete or args.release_ip is not None):
