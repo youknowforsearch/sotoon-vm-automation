@@ -1,4 +1,5 @@
 workspace: "WORKSPACE-UUID"
+workspace_name: "WORKSPACE-NAME"   # disk commands: builds <name>-<uuid-without-dashes>
 token: "TOKEN-WITH-Valid-Creds"
 
 # Inherited by every group; any key can be overridden per group.
