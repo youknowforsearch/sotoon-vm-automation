@@ -305,8 +305,16 @@ def create_group(api, cfg, names, skip_nics=False, disk_api=None, disks=None):
     for vm in names:
         try:
             claims = (disks or {}).get(vm, {})
-            for claim, body in claims.items():
-                ensure_disk(disk_api, vm, claim, body)
+            for name, body in claims.items():
+                if body is None and not disk_api.dry_run:
+                    claim = disk_api.get(pvc(disk_api.ns, name))
+                    if claim["metadata"].get("deletionTimestamp"):
+                        raise APIError(f"existing disk {name} is being deleted")
+                    if attachments(disk_api, disk_api.ns, name):
+                        raise APIError(f"existing disk {name} is already attached")
+            for body in claims.values():
+                if body is not None:
+                    disk_api.post(pvcs(disk_api.ns), body)
             made.append(build(api, cfg, vm, itype, skip_nics, claims))
         except APIError as e:
             print(f"  FAILED {vm}: {e.args[0]}")
@@ -495,26 +503,6 @@ def disk_body(name, size, tier):
                      "accessModes": ["ReadWriteOnce"]}}
 
 
-def ensure_disk(api, vm, name, body):
-    try:
-        api.post(pvcs(api.ns), body)
-    except APIError as error:
-        if error.code != 409:
-            raise
-        existing = api.get(pvc(api.ns, name))
-        spec, metadata = existing["spec"], existing["metadata"]
-        annotations = metadata.get("annotations") or {}
-        if (metadata.get("deletionTimestamp")
-                or annotations.get(TIER_KEY) != body["metadata"]["annotations"][TIER_KEY]
-                or spec["resources"]["requests"]["storage"]
-                != body["spec"]["resources"]["requests"]["storage"]
-                or any(spec.get(key) != body["spec"][key]
-                       for key in ("storageClassName", "volumeMode", "accessModes"))):
-            raise APIError(f"existing disk {name} does not match the inventory")
-        if any(host != vm for host, _ in attachments(api, api.ns, name)):
-            raise APIError(f"existing disk {name} is attached to another VM")
-
-
 def inventory_disks(path, workspace, token, groups, dry_run):
     plans, seen, tiers = {}, set(), set()
     for group, cfg in groups:
@@ -529,14 +517,23 @@ def inventory_disks(path, workspace, token, groups, dry_run):
             for key, disk in disks.items():
                 if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", key):
                     raise SystemExit(f"{group}: invalid disk key {key!r}")
-                name = f"{vm}-{key}"
-                if len(name) > 253 or not re.fullmatch(
+                if not isinstance(disk, dict):
+                    raise SystemExit(f"{group}.{key}: expected existing or size and optional tier")
+                reuse = "existing" in disk
+                if reuse and set(disk) != {"existing"}:
+                    raise SystemExit(f"{group}.{key}: existing cannot be combined with size or tier")
+                name = disk["existing"] if reuse else f"{vm}-{key}"
+                if not isinstance(name, str) or len(name) > 253 or not re.fullmatch(
                     r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*", name
                 ):
                     raise SystemExit(f"{group}: invalid disk name {name!r}")
                 if name in seen:
                     raise SystemExit(f"duplicate inventory disk {name}")
-                if not isinstance(disk, dict) or set(disk) - {"size", "tier"} or "size" not in disk:
+                seen.add(name)
+                if reuse:
+                    claims[name] = None
+                    continue
+                if set(disk) - {"size", "tier"} or "size" not in disk:
                     raise SystemExit(f"{group}.{key}: expected size and optional tier")
                 try:
                     size = size_gi(disk["size"])
@@ -546,7 +543,6 @@ def inventory_disks(path, workspace, token, groups, dry_run):
                 if not isinstance(tier, str) or not tier or tier in EXCLUDED_STORAGE_TIERS:
                     raise SystemExit(f"{group}.{key}: invalid disk tier {tier!r}")
                 claims[name] = disk_body(name, size, tier)
-                seen.add(name)
                 tiers.add(tier)
             plans[group][vm] = claims
     if not plans:
