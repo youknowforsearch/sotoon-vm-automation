@@ -155,6 +155,28 @@ namespace `<workspace_name>-<workspace-without-dashes>`. The v2 VM API only
 references claims; disk CRUD goes through v1, so `disk` commands read
 `workspace_name:` too.
 
+
+Declare network data disks under a VM group's `disks` map:
+
+```yaml
+disks:
+  data:
+    size: 500Gi
+    tier: ultra
+  logs:
+    size: 100Gi
+```
+
+VM creation requests one PVC per VM and disk key, named `<vm>-<key>`, and
+includes the claims in the instance creation request. Sizes must be positive
+whole GiB and the default tier is `premium`. Set `workspace_name` at the
+inventory root. Use the normal group command with `--dry-run` to preview both
+requests. The instance type still determines the local OS disk.
+
+A retry can reuse a matching PVC, provided it is unattached or belongs to the
+same VM. VM and network resource creation retain their existing behavior on
+reruns. Group deletion keeps PVCs. Use `disk delete` to remove them explicitly.
+
 ```bash
 ./sotoon_vm.py inventory.yaml disk list [--json]
 ./sotoon_vm.py inventory.yaml disk create NAME --size 20Gi [--tier premium] [--attach VM]

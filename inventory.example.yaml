@@ -1,5 +1,5 @@
 workspace: "WORKSPACE-UUID"
-workspace_name: "WORKSPACE-NAME"   # disk commands: builds <name>-<uuid-without-dashes>
+workspace_name: "WORKSPACE-NAME"   # network disks: builds <name>-<uuid-without-dashes>
 token: "TOKEN-WITH-Valid-Creds"
 
 # Inherited by every group; any key can be overridden per group.
@@ -19,13 +19,19 @@ groups:
 
   kafka:
     name: kafka-internal
-    count: 2                   # -> kafka-internal-01 .. kafka-internal-02
+    count: 2                   # -> kafka-internal-1 .. kafka-internal-2
     type:
       group: general           # eco | general | compute | memory
       cores: 8
       os_disk: 480Gi           # total, must divide by cores -> g1d60-8
     labels:
       app: apache-kafka
+    disks:
+      data:
+        size: 500Gi
+        tier: ultra
+      logs:
+        size: 100Gi          # defaults to premium
 
  # haproxy:
  #   name: lb                  # -> lb-1, lb-2 instead of haproxy-1

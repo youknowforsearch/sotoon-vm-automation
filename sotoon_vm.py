@@ -155,7 +155,7 @@ class API:
         self._call("DELETE", f"/workspaces/{self.ws}/{plural}/{name}")
 
 
-def build(api, cfg, vm, itype, skip_nics=False):
+def build(api, cfg, vm, itype, skip_nics=False, claims=()):
     labels, net = dict(cfg.get("labels", {})), cfg["network"]
 
     if skip_nics:
@@ -174,14 +174,14 @@ def build(api, cfg, vm, itype, skip_nics=False):
             link_spec["externalIPRef"] = {"name": external_ip}
         link = api.post("Link", "links", f"{vm}-nic0", link_spec, labels)
 
-    # No volumes at create time: the instance type's d<n> fixes the local OS disk.
-    # Attach network disks afterwards with `disk create --attach` / `disk attach`.
     spec = {
         "imageSource": {"image": cfg["image"]},
         "type": itype,
         "poweredOn": cfg.get("powered_on", True),
         "interfaces": [{"name": "ens3", "link": link}],
     }
+    if claims:
+        spec["volumes"] = [{"persistentVolumeClaim": {"claimName": claim}} for claim in claims]
     # SSH is authenticated through Sotoon IAM; set `iam_ssh: false` to turn it off.
     spec["iamEnabled"] = cfg.get("iam_ssh", True)
     if user := cfg.get("user"):
@@ -297,14 +297,17 @@ def release_ip(api, vms):
     return failed
 
 
-def create_group(api, cfg, names, skip_nics=False):
+def create_group(api, cfg, names, skip_nics=False, disk_api=None, disks=None):
     """-> (created names, failed names). Errors are per VM, never fatal."""
     itype = instance_type(cfg["type"])
     print(f"{len(names)} x {itype} / {cfg['image']}: {names[0]} .. {names[-1]}")
     made, failed = [], []
     for vm in names:
         try:
-            made.append(build(api, cfg, vm, itype, skip_nics))
+            claims = (disks or {}).get(vm, {})
+            for claim, body in claims.items():
+                ensure_disk(disk_api, vm, claim, body)
+            made.append(build(api, cfg, vm, itype, skip_nics, claims))
         except APIError as e:
             print(f"  FAILED {vm}: {e.args[0]}")
             failed.append(vm)
@@ -482,20 +485,89 @@ def disk_list(api, ns, as_json):
           f"{sum(row['gib'] for row in rows):.0f} GiB")
 
 
-def disk_create(api, ns, name, size, tier, attach_to, inventory, globals_):
-    check_tier(api, tier)
-    size = size_gi(size)
-    if attach_to:
-        vm = api.get(instance(ns, attach_to))  # fail before creating anything
-        require_resource_version(vm, f"instance {attach_to}")
-    body = {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+def disk_body(name, size, tier):
+    return {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
             "metadata": {"name": name,
                          "annotations": {TIER_KEY: tier,
                                          "pvc.engine.sotoon.ir/source-type": "blank"}},
             "spec": {"resources": {"requests": {"storage": size}},
                      "volumeMode": "Block", "storageClassName": "general-purpose",
                      "accessModes": ["ReadWriteOnce"]}}
-    api.post(pvcs(ns), body)
+
+
+def ensure_disk(api, vm, name, body):
+    try:
+        api.post(pvcs(api.ns), body)
+    except APIError as error:
+        if error.code != 409:
+            raise
+        existing = api.get(pvc(api.ns, name))
+        spec, metadata = existing["spec"], existing["metadata"]
+        annotations = metadata.get("annotations") or {}
+        if (metadata.get("deletionTimestamp")
+                or annotations.get(TIER_KEY) != body["metadata"]["annotations"][TIER_KEY]
+                or spec["resources"]["requests"]["storage"]
+                != body["spec"]["resources"]["requests"]["storage"]
+                or any(spec.get(key) != body["spec"][key]
+                       for key in ("storageClassName", "volumeMode", "accessModes"))):
+            raise APIError(f"existing disk {name} does not match the inventory")
+        if any(host != vm for host, _ in attachments(api, api.ns, name)):
+            raise APIError(f"existing disk {name} is attached to another VM")
+
+
+def inventory_disks(path, workspace, token, groups, dry_run):
+    plans, seen, tiers = {}, set(), set()
+    for group, cfg in groups:
+        disks = cfg.get("disks", {})
+        if not isinstance(disks, dict):
+            raise SystemExit(f"{group}: disks must be a mapping")
+        if not disks:
+            continue
+        plans[group] = {}
+        for vm in vm_names(cfg):
+            claims = {}
+            for key, disk in disks.items():
+                if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", key):
+                    raise SystemExit(f"{group}: invalid disk key {key!r}")
+                name = f"{vm}-{key}"
+                if len(name) > 253 or not re.fullmatch(
+                    r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*", name
+                ):
+                    raise SystemExit(f"{group}: invalid disk name {name!r}")
+                if name in seen:
+                    raise SystemExit(f"duplicate inventory disk {name}")
+                if not isinstance(disk, dict) or set(disk) - {"size", "tier"} or "size" not in disk:
+                    raise SystemExit(f"{group}.{key}: expected size and optional tier")
+                try:
+                    size = size_gi(disk["size"])
+                except (ValueError, OverflowError, TypeError, SystemExit):
+                    raise SystemExit(f"{group}.{key}: use a positive whole GiB size") from None
+                tier = disk.get("tier", "premium")
+                if not isinstance(tier, str) or not tier or tier in EXCLUDED_STORAGE_TIERS:
+                    raise SystemExit(f"{group}.{key}: invalid disk tier {tier!r}")
+                claims[name] = disk_body(name, size, tier)
+                seen.add(name)
+                tiers.add(tier)
+            plans[group][vm] = claims
+    if not plans:
+        return None, plans
+    workspace_name = yaml.safe_load(path.read_text()).get("workspace_name")
+    if not isinstance(workspace_name, str) or not workspace_name:
+        raise SystemExit("inventory disks require workspace_name")
+    api = DiskAPI(token, f"{workspace_name}-{str(workspace).replace('-', '')}", dry_run)
+    if not dry_run:
+        for tier in sorted(tiers):
+            check_tier(api, tier)
+    return api, plans
+
+
+def disk_create(api, ns, name, size, tier, attach_to, inventory, globals_):
+    check_tier(api, tier)
+    size = size_gi(size)
+    if attach_to:
+        vm = api.get(instance(ns, attach_to))  # fail before creating anything
+        require_resource_version(vm, f"instance {attach_to}")
+    api.post(pvcs(ns), disk_body(name, size, tier))
     if not api.dry_run:
         print(f"created {name} ({tier}, {size})")
     if attach_to:
@@ -833,6 +905,9 @@ def main():
 
     workspace, token, groups = load_inventory(args.inventory, args.groups)
 
+    disk_api, disks = (None, {}) if args.delete else inventory_disks(
+        args.inventory, workspace, token, groups, args.dry_run)
+
     failed, waiting, wants_secret = [], [], False
     for name, cfg in groups:
         api = API(token, workspace, cfg.get("region", "thr1"), args.dry_run)
@@ -840,7 +915,7 @@ def main():
         if args.delete:
             failed += teardown(api, cfg)
             continue
-        made, bad = create_group(api, cfg, vm_names(cfg), args.skip_nics)
+        made, bad = create_group(api, cfg, vm_names(cfg), args.skip_nics, disk_api, disks.get(name))
         failed += bad
         wants_secret |= bool(cfg.get("user")) and bool(made)
         if made:
