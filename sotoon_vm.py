@@ -601,12 +601,7 @@ def disk_delete(api, ns, name, yes):
             raise SystemExit(f"detach conflict on {host} (volumes[{index}]): "
                              f"{e.args[0].splitlines()[0]}\n{name} was not deleted")
         print(f"  detached from {host}")
-    try:
-        api.delete(pvc(ns, name), precondition)
-    except APIError as e:
-        raise SystemExit(f"delete precondition was not accepted or failed: {e.args[0]}\n"
-                         f"{name} was not deleted; confirm Sotoon DeleteOptions/uid "
-                         "support before retrying")
+    api.delete(pvc(ns, name), precondition)
     print(f"deleted {name}")
 
 
@@ -782,7 +777,7 @@ def main():
         if globals_.get("vm"):
             pass  # explicit VM selection falls through to the VM path
         elif globals_.get("disk") or not ambiguous:
-            return disk_main(inventory, rest[3:], globals_)
+            return disk_main(inventory, rest[2:], globals_)
         else:
             raise SystemExit(
                 f"ambiguous: the inventory has a VM group named 'disk' and "
