@@ -67,7 +67,7 @@ stay up on the private network.
 
 ```yaml
 workspace: "00000000-0000-0000-0000-000000000000"
-workspace_name: "my-workspace"   # disk commands: builds <workspace_name>-<workspace w/o dashes>
+workspace_name: "my-workspace"   # network disks: builds <workspace_name>-<workspace w/o dashes>
 token: "service-user:<token>"
 
 vars:                        # inherited by every group
@@ -138,6 +138,7 @@ by key rather than replacing the whole block.
 | `iam_ssh` | SSH auth through Sotoon IAM, default `true` |
 | `powered_on` | create stopped with `false` |
 | `cloud_init_base64` | base64 cloud-init, sent as `userData` |
+| `disks` | per-VM data disks to create or existing PVCs to attach, requires top-level `workspace_name` |
 | `labels` | key/value, applied to all three resources |
 
 ### Instance types
@@ -184,10 +185,18 @@ disks:
     existing: retained-data
 ```
 
-Declare each existing disk only once across the selected VMs. The live command
-checks that the PVC exists and is detached before creating the VM. Dry run
-previews the reference. For a VM that already exists, use `disk attach`.
-Group deletion keeps PVCs. Use `disk delete` to remove them explicitly.
+Put an `existing` reference in a single-VM group. Each PVC name must be unique
+across the selected VMs, including generated names. If a disk key inherits
+`size` or `tier` from `vars.disks`, use a different key or remove the inherited
+fields. The inventory merges nested maps.
+
+If provisioning stops after creating PVCs, declare each retained PVC by name
+with `existing` in the retry group. Select that group explicitly when the
+original group would generate the same names. The live command checks that
+each PVC exists, is detached, and has no pending deletion. Dry run prints the
+claim references and skips these live checks.
+For a VM that already exists, use `disk attach`. Group deletion keeps PVCs.
+Use `disk delete` to remove them explicitly.
 
 ```bash
 ./sotoon_vm.py inventory.yaml disk list [--json]

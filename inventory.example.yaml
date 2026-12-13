@@ -51,3 +51,12 @@ groups:
  #     os_disk: 30Gi
  #   network:
  #     public_ip: true
+
+  # Uncomment the group and preview it with:
+  # ./sotoon_vm.py inventory.yaml recovery --dry-run
+  # recovery:
+  #   hosts: [kafka-recovery]   # one VM for this existing PVC
+  #   type: g1d60-8
+  #   disks:
+  #     data:
+  #       existing: kafka-internal-1-data  # must be detached
