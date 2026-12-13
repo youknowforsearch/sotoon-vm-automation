@@ -180,7 +180,7 @@ references claims; disk CRUD goes through v1, so `disk` commands read
 - **resize** grows only; shrinking is refused before anything is sent.
 - **retier** replaces the tier annotation. Valid names come from
   `GET .../v1alpha1/storagetiers` (standard, premium, ultra, ultra2, ultra3,
-  ultra5; this cluster also lists test/unlimited tiers).
+  ultra5). Create and retier exclude test and unlimited tiers listed by Sotoon.
 
 If your inventory has a VM group named `disk`, `inventory.yaml disk <action>` is
 ambiguous whenever `<action>` is also a disk command. That is rejected before
@@ -202,9 +202,9 @@ Safety details:
   surfaces as a conflict and nothing is removed.
 - **delete** re-reads the PVC (uid check) *before* detaching, then detaches with
   the guarded patch and deletes with a `DeleteOptions` `preconditions.uid` from
-  the PVC shown at confirmation. Sotoon's support for the uid precondition is
-  **unverified**; if the API rejects it, the command aborts and does not fall
-  back to an unconditional delete.
+  the PVC shown at confirmation. Live testing in `intouch` returned HTTP 409
+  for a mismatched UID and succeeded with the matching UID. The command displays
+  any deletion error from Sotoon.
 - **create --attach** validates the target VM (including its `resourceVersion`)
   before creating the PVC. If the PVC is created but attachment fails, it says so
   and prints a shell-quoted `disk attach` command to resume (including `--disk`

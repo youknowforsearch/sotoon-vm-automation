@@ -18,7 +18,7 @@ choose the path explicitly.
 Disk commands talk to the v1 compute API and need `workspace_name:` in the
 inventory beside `workspace:` and `token:`; the namespace is
 `<workspace_name>-<workspace-without-dashes>`. Every disk command takes
-`--dry-run` (global, before or after the subcommand) and prints instead of sending.
+`--dry-run` (before or after the subcommand) to preview writes using live GETs.
 
 The inventory has top-level `vars:` inherited by every group and a `groups:` map
 that overrides them, ansible-style. Each group fans out to `count:` numbered VMs
@@ -38,6 +38,7 @@ CORE_V1 = "api/v1"                          # core/v1, unencoded paths answer di
 CRD_V1 = "apis/compute.cafebazaar.cloud/v1alpha1"
 TIER_KEY = "compute.cafebazaar.cloud/storage-tier"
 TIER_POINTER = "/metadata/annotations/compute.cafebazaar.cloud~1storage-tier"
+EXCLUDED_STORAGE_TIERS = {"high-limit-test", "ultra2-second-ceph-test", "unlimited"}
 DISK_ACTIONS = ("list", "create", "attach", "detach", "delete", "resize", "retier")
 FAMILY = {"eco": "e", "economy": "e", "general": "g", "general-purpose": "g",
           "compute": "c", "compute-optimized": "c", "memory": "m", "memory-optimized": "m"}
@@ -385,10 +386,12 @@ class DiskAPI:
 
 
 def check_tier(api, tier):
-    """Validate against the live storagetiers list, but don't block if unreadable."""
+    if tier in EXCLUDED_STORAGE_TIERS:
+        raise SystemExit(f"unsupported storage tier {tier!r}")
     try:
         items = (api.get(f"{CRD_V1}/storagetiers") or {}).get("items", [])
-        names = [item["metadata"]["name"] for item in items]
+        names = [item["metadata"]["name"] for item in items
+                 if item["metadata"]["name"] not in EXCLUDED_STORAGE_TIERS]
     except APIError as e:
         print(f"warn: cannot list storage tiers ({e.args[0].splitlines()[0]}); skipping check")
         return
