@@ -113,6 +113,13 @@ groups:
     network:
       public_ip: true
       ip: 10.0.0.15          # pin the private IP (single VM only)
+    disks:
+      data:
+        size: 500Gi
+        tier: Ultra5
+      log:
+        size: 100Gi
+        tier: Ultra
 ```
 
 Group values override `vars`; nested maps (`network`, `user`, `labels`) merge key
